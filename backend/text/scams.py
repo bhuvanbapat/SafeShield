@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from backend.text.payments import KNOWN_HANDLES
+from backend.text.payments import _UPI_LINK, KNOWN_HANDLES
 from backend.text.payments import check as payment_check
 
 STRONG = "strong"
@@ -426,11 +426,15 @@ def _matches(rule: _Rule, sentence: str) -> re.Match[str] | None:
 
 def find_signs(text: str) -> ScamRuleReport:
     post = text.strip()
+    # A UPI link or scanned QR code (upi://pay?pa=…) is read field by field in payments.py. The phrase rules see a
+    # placeholder instead (4 December 2026): otherwise the "pay" inside "upi://pay" read as a request for money, and
+    # every QR code, a shop's or a friend's included, scored as a strong payment-handle sign.
+    phrases = _UPI_LINK.sub("upi-link", post)
     # Looked for once. Once per sentence, a message of 10,000 line breaks took eight minutes.
-    rules = [rule for rule in _RULES if rule.needs is None or not rule.needs_whole_post or rule.needs.search(post)]
+    rules = [rule for rule in _RULES if rule.needs is None or not rule.needs_whole_post or rule.needs.search(phrases)]
     signs: list[ScamSign] = []
     seen: set[str] = set()
-    for sentence in _SENTENCE.split(post):
+    for sentence in _SENTENCE.split(phrases):
         if _discusses_scams(sentence):
             continue
         for rule in rules:
@@ -445,9 +449,21 @@ def find_signs(text: str) -> ScamRuleReport:
                     strength = WEAK
                 signs.append(ScamSign(rule.sign, rule.category, strength, rule.why, match.group(0).strip()[:120]))
 
+    # A message that asks for money through a UPI link to a personal ID ("Pay Rs 500 here: upi://pay?pa=x@ybl") is still the
+    # payment-handle sign; a QR code or link on its own is not, as every one of them names a payee.
+    report = payment_check(post)
+    if "payment_handle" not in seen:
+        for sentence in _SENTENCE.split(phrases):
+            if "upi-link" in sentence and not _discusses_scams(sentence) and _ASKS_PAYMENT.search(sentence.replace("upi-link", " ")):
+                payee = next((item.payee_id for item in report.requests if item.kind == "pay_link" and item.personal and item.payee_id), None)
+                if payee:
+                    seen.add("payment_handle")
+                    signs.append(ScamSign("payment_handle", "payment_request", STRONG, "Asks for money to a personal payment handle.", payee))
+                break
+
     # UPI payment requests checked against RBI and NPCI guidance (payments.py). Context notes are shown with the request,
     # not counted; a sign the phrase rules above already found isn't added twice.
-    for item in payment_check(post).signs:
+    for item in report.signs:
         if item.strength == "context" or (item.sign == "upi_pay_to_receive" and "pay_to_receive" in seen):
             continue
         signs.append(ScamSign(item.sign, "payment_request", item.strength, item.why, item.quote))
